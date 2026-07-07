@@ -240,66 +240,39 @@ async def ready_loop(user_id):
         remaining = state["deadline"] - now
         remaining_seconds = remaining.total_seconds()
 
+        try:
+            await asyncio.sleep(1)
+        except asyncio.CancelledError:
+            return
+
+        state = ready_states.get(user_id)
+        if not state:
+            return
+
+        now = datetime.now(timezone.utc)
+        remaining = state["deadline"] - now
+        remaining_seconds = remaining.total_seconds()
+
         if remaining_seconds > 0:
-            targets = state["pre_targets"]
-            index = state["pre_index"]
-
-            if index >= len(targets):
-                try:
-                    await asyncio.sleep(remaining_seconds)
-                except asyncio.CancelledError:
-                    return
-                continue
-
-            next_target = targets[index]
-            if remaining_seconds <= next_target:
-                await state["channel"].send(
-                    f"**{state['name']} is ready in {format_duration(next_target)}.**"
-                )
-                state["pre_index"] += 1
-                continue
-
-            sleep_for = remaining_seconds - next_target
-            try:
-                await asyncio.sleep(sleep_for)
-            except asyncio.CancelledError:
-                return
+            for target in state["pre_targets"]:
+                if target in state["sent_pre"]:
+                    continue
+                if remaining_seconds <= target:
+                    await state["channel"].send(
+                        f"**{state['name']} is ready in {format_duration(target)}.**"
+                    )
+                    state["sent_pre"].add(target)
             continue
 
         late_seconds = abs(remaining_seconds)
-        targets = state["late_targets"]
-        index = state["late_index"]
-
-        if index >= len(targets):
-            repeat_interval = targets[-1] if targets else 300
-            try:
-                await asyncio.sleep(repeat_interval)
-            except asyncio.CancelledError:
-                return
-
-            state = ready_states.get(user_id)
-            if not state:
-                return
-
-            late_by = datetime.now(timezone.utc) - state["deadline"]
-            await state["channel"].send(
-                f"**{state['name']} is late by {format_duration(late_by)} and should be ready now!**"
-            )
-            continue
-
-        next_target = targets[index]
-        if late_seconds >= next_target:
-            await state["channel"].send(
-                f"**{state['name']} is late by {format_duration(next_target)} and should be ready now!**"
-            )
-            state["late_index"] += 1
-            continue
-
-        sleep_for = next_target - late_seconds
-        try:
-            await asyncio.sleep(sleep_for)
-        except asyncio.CancelledError:
-            return
+        for target in state["late_targets"]:
+            if target in state["sent_late"]:
+                continue
+            if late_seconds >= target:
+                await state["channel"].send(
+                    f"**{state['name']} is late by {format_duration(target)} and should be ready now!**"
+                )
+                state["sent_late"].add(target)
 
 @bot.event
 async def on_ready():
@@ -385,8 +358,8 @@ async def ready(ctx, when: str = None):
         "deadline": datetime.now(timezone.utc) + duration,
         "pre_targets": build_ready_targets(duration.total_seconds()),
         "late_targets": list(reversed(build_ready_targets(duration.total_seconds()))),
-        "pre_index": 0,
-        "late_index": 0,
+        "sent_pre": set(),
+        "sent_late": set(),
         "task": asyncio.create_task(ready_loop(user_id)),
     }
 
