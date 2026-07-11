@@ -1,6 +1,9 @@
 import os
 from datetime import datetime, timedelta, timezone
 
+from google.oauth2 import service_account
+from googleapiclient.discovery import build
+
 PYTHON_HOME = r"C:\Users\venka\.cache\codex-runtimes\codex-primary-runtime\dependencies\python"
 PYTHON_DLLS = os.path.join(PYTHON_HOME, "DLLs")
 
@@ -55,6 +58,64 @@ APPLICATION_ID = 1523874542148391154
 APPLICATION_PUBLIC_KEY = "73f337898f9bd064a99d6fce9d34e320f002fe507cc5c13a78f97ccacd635a4b"
 
 bot = commands.Bot(command_prefix="!", intents=intents, application_id=APPLICATION_ID, help_command=None)
+
+GCP_PROJECT_ID = os.getenv("GCP_PROJECT_ID")
+GCP_ZONE = os.getenv("GCP_ZONE")
+PALWORLD_INSTANCE = os.getenv("PALWORLD_INSTANCE")
+PALWORLD_PORT = os.getenv("PALWORLD_PORT", "8211")
+
+
+credentials = service_account.Credentials.from_service_account_file(
+    os.getenv("GOOGLE_APPLICATION_CREDENTIALS")
+)
+
+compute = build(
+    "compute",
+    "v1",
+    credentials=credentials
+)
+
+def get_instance():
+
+    return compute.instances().get(
+        project=GCP_PROJECT_ID,
+        zone=GCP_ZONE,
+        instance=PALWORLD_INSTANCE
+    ).execute()
+
+
+def get_vm_status():
+
+    return get_instance()["status"]
+
+
+def get_external_ip():
+
+    instance = get_instance()
+
+    return (
+        instance["networkInterfaces"][0]
+        ["accessConfigs"][0]
+        ["natIP"]
+    )
+
+
+async def start_vm():
+
+    compute.instances().start(
+        project=GCP_PROJECT_ID,
+        zone=GCP_ZONE,
+        instance=PALWORLD_INSTANCE
+    ).execute()
+
+
+async def stop_vm():
+
+    compute.instances().stop(
+        project=GCP_PROJECT_ID,
+        zone=GCP_ZONE,
+        instance=PALWORLD_INSTANCE
+    ).execute()
 
 helper = Helper()
 
@@ -364,6 +425,34 @@ async def ready(ctx, when: str = None):
     }
 
     await ctx.send(f"**{ctx.author.display_name} will be ready in {format_duration(duration)}.**")
+
+@bot.command()
+async def play(ctx):
+
+    ip = get_external_ip()
+    status = get_vm_status()
+
+    if status == "RUNNING":
+        await ctx.send(f"Palworld server is already running at `{ip}:{PALWORLD_PORT}`")
+        return
+
+    await ctx.send("Starting Palworld server...")
+    await start_vm()
+    await ctx.send(f"Palworld server started! Connect at `{ip}:{PALWORLD_PORT}`")
+
+
+@bot.command()
+async def stop(ctx):
+
+    status = get_vm_status()
+
+    if status != "RUNNING":
+        await ctx.send("Palworld server is not running.")
+        return
+
+    await ctx.send("Stopping Palworld server...")
+    await stop_vm()
+    await ctx.send("Palworld server stopped.")
 
 discord_token = os.getenv("DISCORD_BOT_TOKEN")
 if not discord_token:
