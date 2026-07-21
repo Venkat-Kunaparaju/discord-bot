@@ -44,6 +44,7 @@ SUMMONERS_TO_POLL = [
     ("MrGulabJamunBoi", "booby"),
     ("2 STROKE GOAT", "urmom"),
     ("NigiriSimp", "sushi"),
+    ("Scaredrew", "4174"),
 ]
 previous_lp = {}  # Store previous LP for each summoner
 previous_rank = {}  # Store previous rank (tier+division) for each summoner
