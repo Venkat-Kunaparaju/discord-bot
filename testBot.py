@@ -1,9 +1,4 @@
 import os
-from datetime import datetime, timedelta, timezone
-
-from google.oauth2 import service_account
-from googleapiclient.discovery import build
-
 PYTHON_HOME = r"C:\Users\venka\.cache\codex-runtimes\codex-primary-runtime\dependencies\python"
 PYTHON_DLLS = os.path.join(PYTHON_HOME, "DLLs")
 
@@ -29,8 +24,7 @@ load_dotenv_file()
 import discord
 from discord.ext import commands
 
-import asyncio  
-import re
+import asyncio
 
 from helper import Helper
 from riotwatcher import LolWatcher, RiotWatcher
@@ -52,7 +46,21 @@ last_match_ids = {}  # Store last match ID for each summoner
 poll_channel = None  # Channel to send updates to
 poll_task = None  # Background task reference for LP polling
 poll_games_task = None  # Background task reference for games polling
-ready_states = {}
+
+TIER_ORDER = {
+    "IRON": 0,
+    "BRONZE": 1,
+    "SILVER": 2,
+    "GOLD": 3,
+    "PLATINUM": 4,
+    "EMERALD": 5,
+    "DIAMOND": 6,
+    "MASTER": 7,
+    "GRANDMASTER": 8,
+    "CHALLENGER": 9,
+}
+DIVISION_OFFSET = {"IV": 0, "III": 100, "II": 200, "I": 300}
+ELITE_TIERS = {"MASTER", "GRANDMASTER", "CHALLENGER"}
 
 intents = discord.Intents.default()
 intents.message_content = True
@@ -62,64 +70,6 @@ APPLICATION_PUBLIC_KEY = "73f337898f9bd064a99d6fce9d34e320f002fe507cc5c13a78f97c
 
 bot = commands.Bot(command_prefix="!", intents=intents, application_id=APPLICATION_ID, help_command=None)
 
-GCP_PROJECT_ID = os.getenv("GCP_PROJECT_ID")
-GCP_ZONE = os.getenv("GCP_ZONE")
-PALWORLD_INSTANCE = os.getenv("PALWORLD_INSTANCE")
-PALWORLD_PORT = os.getenv("PALWORLD_PORT", "8211")
-
-
-credentials = service_account.Credentials.from_service_account_file(
-    os.getenv("GOOGLE_APPLICATION_CREDENTIALS")
-)
-
-compute = build(
-    "compute",
-    "v1",
-    credentials=credentials
-)
-
-def get_instance():
-
-    return compute.instances().get(
-        project=GCP_PROJECT_ID,
-        zone=GCP_ZONE,
-        instance=PALWORLD_INSTANCE
-    ).execute()
-
-
-def get_vm_status():
-
-    return get_instance()["status"]
-
-
-def get_external_ip():
-
-    instance = get_instance()
-
-    return (
-        instance["networkInterfaces"][0]
-        ["accessConfigs"][0]
-        ["natIP"]
-    )
-
-
-async def start_vm():
-
-    compute.instances().start(
-        project=GCP_PROJECT_ID,
-        zone=GCP_ZONE,
-        instance=PALWORLD_INSTANCE
-    ).execute()
-
-
-async def stop_vm():
-
-    compute.instances().stop(
-        project=GCP_PROJECT_ID,
-        zone=GCP_ZONE,
-        instance=PALWORLD_INSTANCE
-    ).execute()
-
 helper = Helper()
 
 api_key = os.getenv("RIOT_API_KEY")
@@ -127,6 +77,46 @@ if not api_key:
     raise RuntimeError("RIOT_API_KEY is not set. Put it in your environment or .env file.")
 watcher = LolWatcher(api_key)
 riot_watcher = RiotWatcher(api_key)
+
+def ladder_points(tier, division, lp):
+    """Return a comparable LP total for ranks below Master.
+
+    A tier contains four 100-LP divisions, so this keeps promotions from
+    appearing as large LP losses when the displayed LP resets in the new tier.
+    """
+    tier_index = TIER_ORDER.get(tier)
+    division_offset = DIVISION_OFFSET.get(division)
+    if tier_index is None:
+        return None
+
+    if tier in ELITE_TIERS:
+        # Master+ has no meaningful divisions; its displayed LP is already the
+        # useful measure within that part of the ladder.
+        division_offset = 0
+    elif division_offset is None:
+        return None
+
+    return tier_index * 400 + division_offset + lp
+
+def calculate_lp_change(previous_rank, previous_lp, current_tier, current_division, current_lp):
+    """Calculate LP movement, including promotions between divisions and tiers."""
+    try:
+        previous_tier, previous_division = previous_rank.split(maxsplit=1)
+    except ValueError:
+        return current_lp - previous_lp
+
+    # Master, Grandmaster, and Challenger do not use the four-division ladder.
+    # Their displayed LP is the best available comparison, including when a
+    # player moves between those three tiers.
+    if previous_tier in ELITE_TIERS and current_tier in ELITE_TIERS:
+        return current_lp - previous_lp
+
+    previous_total = ladder_points(previous_tier, previous_division, previous_lp)
+    current_total = ladder_points(current_tier, current_division, current_lp)
+    if previous_total is None or current_total is None:
+        return current_lp - previous_lp
+
+    return current_total - previous_total
 
 async def poll_lp_changes():
     global previous_lp, poll_channel
@@ -157,7 +147,13 @@ async def poll_lp_changes():
                         rank_change_text = f"\nRank changed: {previous_rank[key]} -> {current_rank}"
 
                     if key in previous_lp and previous_lp[key] != current_lp:
-                        lp_change = current_lp - previous_lp[key]
+                        lp_change = calculate_lp_change(
+                            previous_rank.get(key, current_rank),
+                            previous_lp[key],
+                            solo_queue['tier'],
+                            solo_queue['rank'],
+                            current_lp,
+                        )
                         change_type = "gained" if lp_change > 0 else "lost"
                         
                         # Get last match
@@ -243,104 +239,9 @@ def get_queue_name(queue_id):
     }
     return queue_map.get(queue_id, f"Queue {queue_id}")
 
-def parse_ready_duration(raw_value):
-    match = re.fullmatch(r"(\d+)([hm])", raw_value.strip().lower())
-    if not match:
-        return None
-
-    amount = int(match.group(1))
-    if amount <= 0:
-        return None
-
-    if match.group(2) == "h":
-        return timedelta(hours=amount)
-    return timedelta(minutes=amount)
-
-def build_ready_targets(duration_seconds):
-    candidates = [
-        duration_seconds * 0.5,
-        duration_seconds * 0.25,
-        duration_seconds * 0.125,
-        duration_seconds * 0.0625,
-        300,
-    ]
-
-    targets = []
-    seen = set()
-    for candidate in candidates:
-        seconds = int(round(candidate))
-        if seconds <= 0 or seconds >= duration_seconds or seconds in seen:
-            continue
-        seen.add(seconds)
-        targets.append(seconds)
-
-    targets.sort(reverse=True)
-    return targets
-
-def format_duration(value):
-    total_seconds = value.total_seconds() if isinstance(value, timedelta) else float(value)
-    total_seconds = abs(int(round(total_seconds)))
-
-    hours, remainder = divmod(total_seconds, 3600)
-    minutes, seconds = divmod(remainder, 60)
-
-    parts = []
-    if hours:
-        parts.append(f"{hours}h")
-    if minutes:
-        parts.append(f"{minutes}m")
-    if seconds or not parts:
-        parts.append(f"{seconds}s")
-
-    return " ".join(parts)
-
-async def ready_loop(user_id):
-    while True:
-        state = ready_states.get(user_id)
-        if not state:
-            return
-
-        now = datetime.now(timezone.utc)
-        remaining = state["deadline"] - now
-        remaining_seconds = remaining.total_seconds()
-
-        try:
-            await asyncio.sleep(1)
-        except asyncio.CancelledError:
-            return
-
-        state = ready_states.get(user_id)
-        if not state:
-            return
-
-        now = datetime.now(timezone.utc)
-        remaining = state["deadline"] - now
-        remaining_seconds = remaining.total_seconds()
-
-        if remaining_seconds > 0:
-            for target in state["pre_targets"]:
-                if target in state["sent_pre"]:
-                    continue
-                if remaining_seconds <= target:
-                    await state["channel"].send(
-                        f"**{state['name']} is ready in {format_duration(target)}.**"
-                    )
-                    state["sent_pre"].add(target)
-            continue
-
-        late_seconds = abs(remaining_seconds)
-        for target in state["late_targets"]:
-            if target in state["sent_late"]:
-                continue
-            if late_seconds >= target:
-                await state["channel"].send(
-                    f"**{state['name']} is late by {format_duration(target)} and should be ready now!**"
-                )
-                state["sent_late"].add(target)
-
 @bot.event
 async def on_ready():
-    global poll_channel, poll_task, poll_games_task, previous_lp, last_match_ids
+    global poll_channel, poll_task, poll_games_task, previous_lp, previous_rank, last_match_ids
     print(f"Connected as {bot.user}")
 
     # auto-start polling on startup
@@ -360,7 +261,9 @@ async def on_ready():
                 league_entries = watcher.league.by_puuid(region, account['puuid'])
                 solo_queue = next((entry for entry in league_entries if entry['queueType'] == 'RANKED_SOLO_5x5'), None)
                 if solo_queue:
-                    previous_lp[f"{game_name}#{tag_line}"] = solo_queue['leaguePoints']
+                    key = f"{game_name}#{tag_line}"
+                    previous_lp[key] = solo_queue['leaguePoints']
+                    previous_rank[key] = f"{solo_queue['tier']} {solo_queue['rank']}"
             except Exception as e:
                 print(f"Error initializing LP for {game_name}#{tag_line}: {e}")
         poll_task = asyncio.create_task(poll_lp_changes())
@@ -388,74 +291,11 @@ async def champions(ctx):
 async def help(ctx):
     help_text = (
         "**League Bot Commands**\n"
-        "`!ready 30m` or `!ready 3h` - tells the bot you will be ready in that long.\n"
-        "`!ready` - clears your countdown and posts that you are ready now.\n"
         "`!champions` - gives a random role/champion assignment.\n\n"
         "**Auto Updates**\n"
         "The bot also watches tracked summoners and posts rank changes and new game updates automatically."
     )
     await ctx.send(help_text)
-
-@bot.command()
-async def ready(ctx, when: str = None):
-    user_id = ctx.author.id
-
-    if when is None:
-        state = ready_states.pop(user_id, None)
-        if state and not state["task"].done():
-            state["task"].cancel()
-        await ctx.send(f"**{ctx.author.display_name} is ready!**")
-        return
-
-    duration = parse_ready_duration(when)
-    if duration is None:
-        await ctx.send("Use `!ready 30m` or `!ready 3h`.")
-        return
-
-    state = ready_states.pop(user_id, None)
-    if state and not state["task"].done():
-        state["task"].cancel()
-
-    ready_states[user_id] = {
-        "name": ctx.author.display_name,
-        "channel": ctx.channel,
-        "deadline": datetime.now(timezone.utc) + duration,
-        "pre_targets": build_ready_targets(duration.total_seconds()),
-        "late_targets": list(reversed(build_ready_targets(duration.total_seconds()))),
-        "sent_pre": set(),
-        "sent_late": set(),
-        "task": asyncio.create_task(ready_loop(user_id)),
-    }
-
-    await ctx.send(f"**{ctx.author.display_name} will be ready in {format_duration(duration)}.**")
-
-@bot.command()
-async def play(ctx):
-
-    ip = get_external_ip()
-    status = get_vm_status()
-
-    if status == "RUNNING":
-        await ctx.send(f"Palworld server is already running at `{ip}:{PALWORLD_PORT}`")
-        return
-
-    await ctx.send("Starting Palworld server...")
-    await start_vm()
-    await ctx.send(f"Palworld server started! Connect at `{ip}:{PALWORLD_PORT}`")
-
-
-@bot.command()
-async def stop(ctx):
-
-    status = get_vm_status()
-
-    if status != "RUNNING":
-        await ctx.send("Palworld server is not running.")
-        return
-
-    await ctx.send("Stopping Palworld server...")
-    await stop_vm()
-    await ctx.send("Palworld server stopped.")
 
 discord_token = os.getenv("DISCORD_BOT_TOKEN")
 if not discord_token:
