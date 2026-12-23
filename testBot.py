@@ -27,7 +27,8 @@ from discord.ext import commands
 import asyncio
 
 from helper import Helper
-from riotwatcher import LolWatcher, RiotWatcher
+from riotwatcher import LolWatcher, RiotWatcher, TftWatcher
+from tft_tracker import TftTracker
 
 # Polling configuration
 SUMMONERS_TO_POLL = [
@@ -46,6 +47,7 @@ last_match_ids = {}  # Store last match ID for each summoner
 poll_channel = None  # Channel to send updates to
 poll_task = None  # Background task reference for LP polling
 poll_games_task = None  # Background task reference for games polling
+poll_tft_task = None  # Background task reference for TFT polling
 
 TIER_ORDER = {
     "IRON": 0,
@@ -77,6 +79,13 @@ if not api_key:
     raise RuntimeError("RIOT_API_KEY is not set. Put it in your environment or .env file.")
 watcher = LolWatcher(api_key)
 riot_watcher = RiotWatcher(api_key)
+tft_api_key = os.getenv("TFT_API_KEY") or api_key
+tft_tracker = TftTracker(
+    TftWatcher(tft_api_key, timeout=15),
+    RiotWatcher(tft_api_key, timeout=15),
+    SUMMONERS_TO_POLL,
+    lambda: poll_channel,
+)
 
 def ladder_points(tier, division, lp):
     """Return a comparable LP total for ranks below Master.
@@ -241,7 +250,7 @@ def get_queue_name(queue_id):
 
 @bot.event
 async def on_ready():
-    global poll_channel, poll_task, poll_games_task, previous_lp, previous_rank, last_match_ids
+    global poll_channel, poll_task, poll_games_task, poll_tft_task, previous_lp, previous_rank, last_match_ids
     print(f"Connected as {bot.user}")
 
     # auto-start polling on startup
@@ -283,6 +292,10 @@ async def on_ready():
         poll_games_task = asyncio.create_task(poll_new_games())
         print('Game polling started.')
 
+    if not (poll_tft_task and not poll_tft_task.done()):
+        poll_tft_task = asyncio.create_task(tft_tracker.run())
+        print('TFT LP and placement polling started.')
+
 @bot.command()
 async def champions(ctx):
     await ctx.send(helper.generate_role_champ())
@@ -290,10 +303,11 @@ async def champions(ctx):
 @bot.command()
 async def help(ctx):
     help_text = (
-        "**League Bot Commands**\n"
+        "**League / TFT Bot Commands**\n"
         "`!champions` - gives a random role/champion assignment.\n\n"
         "**Auto Updates**\n"
-        "The bot also watches tracked summoners and posts rank changes and new game updates automatically."
+        "The bot watches tracked summoners and posts League rank changes and new game updates automatically.\n"
+        "It also posts TFT ranked LP changes and match placements for the same players."
     )
     await ctx.send(help_text)
 
